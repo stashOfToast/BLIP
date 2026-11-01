@@ -3,7 +3,7 @@ This tool detects movements from a video file. It is designed for hours-long sta
 
 ## Intro
 * Made for video processing on **Windows PCs** (started via `.bat` files, set up with `setup.bat`)
-* Tool works on offline PCs, but for first installation (if there is no `/py`, go to an online PC to download the packages)
+* Tool works on offline PCs, but for first installation (if there is no `/py`), go to an online PC to download the packages
 * Supported input file formats: `.mp4, .mov, .m4v, .avi, .mkv, .ts/.mts, .mpg, .wmv, .flv, .webm, .3gp`
 * Recommended: NVIDIA GPU (cuda support)
 
