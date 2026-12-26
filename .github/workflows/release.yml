@@ -8,7 +8,8 @@ name: Release
 #  2. Or run it manually: Actions > Release > Run workflow > pick the bump.
 #
 # The next version is computed from the latest vX.Y.Z tag (v0.0.0 if there is none).
-# The release notes are generated from the commits since the previous tag.
+# The release notes list the commit titles since the previous tag (direct commits, no pull requests needed).
+# No third-party actions and no checkout: everything runs with the GitHub CLI and a job-scoped token.
 
 on:
   push:
@@ -21,9 +22,6 @@ on:
         options: [patch, minor, major]
         default: patch
 
-permissions:
-  contents: write
-
 concurrency:
   group: release
   cancel-in-progress: false
@@ -32,11 +30,12 @@ jobs:
   release:
     if: github.event_name == 'workflow_dispatch' || contains(github.event.head_commit.message, '[release-')
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
     steps:
-      - uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
-
       - name: Decide bump
         id: bump
         env:
@@ -56,7 +55,7 @@ jobs:
         env:
           BUMP: ${{ steps.bump.outputs.bump }}
         run: |
-          latest=$(git tag --list 'v*' | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | sort -V | tail -n1 || true)
+          latest=$(gh api --paginate "repos/${GH_REPO}/tags" --jq '.[].name' | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | sort -V | tail -n1 || true)
           latest=${latest:-v0.0.0}
           IFS=. read -r major minor patch <<< "${latest#v}"
           case "$BUMP" in
@@ -65,7 +64,7 @@ jobs:
             patch) patch=$((patch + 1)) ;;
           esac
           next="v${major}.${minor}.${patch}"
-          if git rev-parse -q --verify "refs/tags/${next}" > /dev/null; then
+          if gh api "repos/${GH_REPO}/git/ref/tags/${next}" > /dev/null 2>&1; then
             echo "Tag ${next} already exists" >&2
             exit 1
           fi
@@ -76,12 +75,17 @@ jobs:
       - name: Create tag and release
         if: steps.version.outputs.next != ''
         env:
-          GH_TOKEN: ${{ github.token }}
           NEXT: ${{ steps.version.outputs.next }}
           PREVIOUS: ${{ steps.version.outputs.previous }}
         run: |
-          args=(--target "$GITHUB_SHA" --title "BLIP ${NEXT}" --generate-notes)
-          if [ "$PREVIOUS" != "v0.0.0" ]; then
-            args+=(--notes-start-tag "$PREVIOUS")
+          # one line per commit: "- title (`abc1234`)", the release marker is cut out of the title
+          item='"- " + (.commit.message | split("\n")[0] | sub("\\s*\\[release-(major|minor|patch)\\]"; ""; "i")) + " (`" + .sha[0:7] + "`)"'
+          if [ "$PREVIOUS" = "v0.0.0" ]; then
+            commits=$(gh api "repos/${GH_REPO}/commits?sha=${GITHUB_SHA}&per_page=100" --jq ".[] | $item")
+            footer="https://github.com/${GH_REPO}/commits/${NEXT}"
+          else
+            commits=$(gh api "repos/${GH_REPO}/compare/${PREVIOUS}...${GITHUB_SHA}" --jq ".commits[] | $item")
+            footer="https://github.com/${GH_REPO}/compare/${PREVIOUS}...${NEXT}"
           fi
-          gh release create "$NEXT" "${args[@]}"
+          notes=$(printf '## Changelog\n\n%s\n\n**Full changelog**: %s\n' "$commits" "$footer")
+          gh release create "$NEXT" --target "$GITHUB_SHA" --title "BLIP ${NEXT}" --notes "$notes"
