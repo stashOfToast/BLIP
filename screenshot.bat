@@ -11,5 +11,7 @@ if not exist "%HERE%py\python.exe" (
 "%HERE%py\python.exe" "%HERE%screenshot.py" %*
 set RC=%ERRORLEVEL%
 rem keep the window open when started by double-click / drag and drop
-echo %cmdcmdline% | findstr /i /c:"%~nx0" >nul && pause
+rem (quotes are stripped before parsing, so special characters in file names stay plain text)
+set "CL=%cmdcmdline:"=%"
+if /i not "%CL:/c =%"=="%CL%" pause
 exit /b %RC%
