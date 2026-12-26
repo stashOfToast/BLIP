@@ -1,4 +1,5 @@
 # torch/torchvision are installed separately by setup_windows.ps1 (CUDA or CPU build)
-ultralytics>=8.3,<9
-opencv-python>=4.9
-numpy
+# Exact versions on purpose (state of Oct 2026): a new release is only used after you have changed it here.
+ultralytics==8.4.177
+opencv-python==4.14.0.94
+numpy==2.5.4

@@ -71,4 +71,6 @@ Order: first a pre-scan decodes only the keyframes (one every ~1-2 s, the time b
 
 - All logic is in `detect_movements.py`, `cut_video.py` and `screenshot.py`. The `.bat` files only start them with the bundled Python.
 - Nothing is downloaded at runtime; the tool works fully offline.
+- `setup.bat` checks the SHA-256 of everything it downloads (Python, pip installer, ffmpeg, model weights) and installs pinned package versions.
+- With `--out`, progress files, logs and the summary are written there too, so the folder with the videos stays untouched.
 - Ultralytics is licensed under AGPL-3.0. 
