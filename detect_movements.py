@@ -20,6 +20,8 @@ Output (next to the video; events_movement/ with --no-object-detection):
   events_named/<video>_E001_00h01m23s456.jpg   (timestamp = position in the video)
   <video file>.blip-named.json                 (saved progress: run the same command again to continue
                                                 after Ctrl+C / a crash; when done, a rerun only says so)
+With --out, the progress files, logs and summary are written there too, so the folder with the videos
+stays untouched.
 
 Examples:
   python detect_movements.py cam1.mp4
@@ -34,6 +36,7 @@ from __future__ import annotations
 
 import argparse
 import datetime as dt
+import hashlib
 import json
 import os
 import queue
@@ -42,6 +45,7 @@ import shutil
 import signal
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import traceback
@@ -748,17 +752,40 @@ class Progress:
 
 # --------------------------------------------------------------------------- saved progress
 
-STATE_VERSION = 1
+STATE_VERSION = 2  # 2: saved progress is bound to the exact video file (size, time, sample hash)
+FINGERPRINT_CHUNK = 1 << 20  # 1 MiB
 SAVE_EVERY = 15.0  # s between progress saves (plus after every event and on Ctrl+C)
 
 
-class State:
-    """Progress file next to the video, named after it (<video file>.blip-named.json / .blip-movement.json).
-    Running the same command again continues where it stopped; other settings or a changed video start over."""
+def video_fingerprint(video: Path) -> dict:
+    """Identifies the exact file a saved progress belongs to: size, modification time and a hash of its first
+    and last MiB (cheap even for huge files). A replaced or edited video therefore never reuses old results."""
+    st = video.stat()
+    h = hashlib.sha256()
+    with open(video, "rb") as f:
+        h.update(f.read(FINGERPRINT_CHUNK))
+        f.seek(max(st.st_size - FINGERPRINT_CHUNK, FINGERPRINT_CHUNK))
+        h.update(f.read(FINGERPRINT_CHUNK))
+    return {"size": st.st_size, "mtime_ns": st.st_mtime_ns, "sample_sha256": h.hexdigest()}
 
-    def __init__(self, video: Path, mode: str, settings: dict):
-        self.path = video.with_name(f"{video.name}.blip-{mode}.json")
-        self.ident = {"version": STATE_VERSION, "video_size": video.stat().st_size,
+
+def side_file(video: Path, args, suffix: str) -> Path:
+    """Progress file / log of a video: next to it, or in --out so that the folder with the videos stays untouched
+    (then with a short path hash in the name, as videos in different sub-folders can have the same name)."""
+    if args.out:
+        tag = hashlib.sha256(str(video.resolve()).encode("utf-8", "replace")).hexdigest()[:8]
+        return Path(args.out) / f"{video.name}.{tag}{suffix}"
+    return video.with_name(f"{video.name}{suffix}")
+
+
+class State:
+    """Progress file next to the video, named after it (<video file>.blip-named.json / .blip-movement.json),
+    or in --out. Running the same command again continues where it stopped; other settings or a changed video
+    start over."""
+
+    def __init__(self, video: Path, mode: str, settings: dict, path: Path):
+        self.path = path
+        self.ident = {"version": STATE_VERSION, "video": video_fingerprint(video),
                       "settings": json.loads(json.dumps(settings))}  # JSON-normalised for comparing
         self.data: dict = {}
         self.t0, self.elapsed_before = time.time(), 0.0
@@ -774,8 +801,9 @@ class State:
         except (OSError, ValueError):
             log(f"  {self.path.name} unreadable -> starting from the beginning")
             return ""
-        if data.get("version") != STATE_VERSION or data.get("video_size") != self.ident["video_size"]:
-            log(f"  {self.path.name} belongs to an older version of the video -> starting from the beginning")
+        if data.get("version") != STATE_VERSION or data.get("video") != self.ident["video"]:
+            log(f"  {self.path.name} does not match this video file (changed, replaced or older version) "
+                f"-> starting from the beginning")
             return ""
         if data.get("settings") != self.ident["settings"]:
             log(f"  {self.path.name} was saved with other settings -> starting from the beginning")
@@ -797,6 +825,7 @@ class State:
             return
         tmp = self.path.with_name(self.path.name + ".tmp")
         try:  # write + rename: a crash mid-save never leaves a half-written state file
+            self.path.parent.mkdir(parents=True, exist_ok=True)
             tmp.write_text(json.dumps({**self.data, **self.ident, "elapsed": round(self.elapsed(), 1)}),
                            encoding="utf-8")
             os.replace(tmp, self.path)
@@ -904,16 +933,16 @@ def probe_duration(video: Path) -> float:
 
 def saved_state(video: Path, args, mode: str) -> dict:
     """Saved progress of this video if it was made with the same settings (start time aside), else {}."""
-    path = video.with_name(f"{video.name}.blip-{mode}.json")
+    path = side_file(video, args, f".blip-{mode}.json")
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
-        size = video.stat().st_size
+        fingerprint = video_fingerprint(video)
     except (OSError, ValueError):
         return {}
     want = json.loads(json.dumps(run_settings(args, mode == "named", output_dir(video, args, mode))))
     have = dict(data.get("settings", {}))
     want.pop("start_time"), have.pop("start_time", None)
-    ok = data.get("version") == STATE_VERSION and data.get("video_size") == size and have == want
+    ok = data.get("version") == STATE_VERSION and data.get("video") == fingerprint and have == want
     return data if ok else {}
 
 
@@ -965,6 +994,7 @@ def write_summary(path: Path, folder: Path, jobs: list[dict], mode: str, t0: flo
         if j.get("error"):
             lines.append(f"{'':5}error: {j['error']}")
     try:
+        path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text("\n".join(lines) + "\n", encoding="utf-8")
     except OSError as e:
         log(f"  WARNING: cannot write {path} ({e})")
@@ -986,7 +1016,7 @@ def overall_line(jobs: list[dict], t0: float) -> str:
 # --------------------------------------------------------------------------- parallel folder mode
 #
 # Every video runs in its own process (this script with a single video), so a crash only stops that video.
-# Their output goes to <video>.blip-<mode>.log; the window shows one live status line per running video.
+# Their output goes to <video>.blip-<mode>.log (in --out, if given); the window shows one live status line per running video.
 
 def parallel_count(value: str, videos: int) -> int:
     cores = os.cpu_count() or 2
@@ -1070,10 +1100,15 @@ def worker_argv(args, video: Path, start: dt.datetime | None) -> list[str]:
 class Worker:
     """One video analysed by its own process; its output goes to <video>.blip-<mode>.log."""
 
-    def __init__(self, job: dict, argv: list[str], mode: str, threads: int):
+    def __init__(self, job: dict, argv: list[str], mode: str, threads: int, log_path: Path):
         self.job, self.status, self.tail = job, "starting", []
-        self.log_path = job["video"].with_name(f"{job['video'].name}.blip-{mode}.log")
-        self.logf = open(self.log_path, "a", encoding="utf-8", errors="replace")
+        self.log_path = log_path
+        try:
+            self.log_path.parent.mkdir(parents=True, exist_ok=True)
+            self.logf = open(self.log_path, "a", encoding="utf-8", errors="replace")
+        except OSError:  # e.g. read-only folder with the videos and no --out: keep the log in the temp folder
+            self.log_path = Path(tempfile.gettempdir()) / log_path.name
+            self.logf = open(self.log_path, "a", encoding="utf-8", errors="replace")
         self.logf.write(f"\n===== {dt.datetime.now():%Y-%m-%d %H:%M:%S}  {subprocess.list2cmdline(argv)}\n")
         # split the CPU between the workers (YOLO on CPU would otherwise start a thread per core in each)
         env = dict(os.environ, OMP_NUM_THREADS=str(threads), MKL_NUM_THREADS=str(threads),
@@ -1127,11 +1162,11 @@ class Worker:
         return f"  [{self.job['index']}/{total}] {name:<40} {self.status}"
 
 
-def finish_job(w: Worker, mode: str) -> str:
+def finish_job(w: Worker, state_file: Path) -> str:
     """Status of a finished worker from its exit code and saved progress; returns a message for the window."""
     job, rc = w.job, w.proc.returncode
     try:
-        data = json.loads(job["video"].with_name(f"{job['video'].name}.blip-{mode}.json").read_text("utf-8"))
+        data = json.loads(state_file.read_text("utf-8"))
     except (OSError, ValueError):
         data = {}
     if rc == 0 and data.get("phase") == "done":
@@ -1153,7 +1188,8 @@ def run_parallel(jobs: list[dict], args, mode: str, folder: Path, summary: Path,
         j["index"] = i
     board = Board(enable_ansi())
     board.message(f"\nRunning {n} videos at a time (each in its own process, {threads} CPU threads each for YOLO).\n"
-                  f"Output of each video: <video>.blip-{mode}.log next to it.  Ctrl+C stops all, progress is saved.\n")
+                  f"Output of each video: <video>.blip-{mode}.log next to it{' (in --out)' if args.out else ''}.  "
+                  f"Ctrl+C stops all, progress is saved.\n")
     pending, running = list(todo), []
     last_summary = 0.0
     try:
@@ -1161,11 +1197,12 @@ def run_parallel(jobs: list[dict], args, mode: str, folder: Path, summary: Path,
             while pending and len(running) < n:
                 job = pending.pop(0)
                 job["status"] = "running"
-                running.append(Worker(job, worker_argv(args, job["video"], job["start"]), mode, threads))
+                running.append(Worker(job, worker_argv(args, job["video"], job["start"]), mode, threads,
+                                      side_file(job["video"], args, f".blip-{mode}.log")))
             for w in [w for w in running if w.proc.poll() is not None]:
                 running.remove(w)
                 w.close()
-                board.message(finish_job(w, mode))
+                board.message(finish_job(w, side_file(w.job["video"], args, f".blip-{mode}.json")))
                 write_summary(summary, folder, jobs, mode, t0)
             if time.time() - last_summary > 60:
                 last_summary = time.time()
@@ -1249,11 +1286,12 @@ def process_video(video: Path, args, detector) -> None:
     log(f"\n=== {video}")
     mode = "movement" if detector is None else "named"
     out_dir = output_dir(video, args, mode)
-    state = State(video, mode, run_settings(args, detector is not None, out_dir))
+    state = State(video, mode, run_settings(args, detector is not None, out_dir),
+                  side_file(video, args, f".blip-{mode}.json"))
     phase = state.load()
     if phase == "done":
         log(f"  already analysed with these settings -> {state.data.get('report', out_dir)}\n"
-            f"  (delete {state.path.name} next to the video to analyse it again)")
+            f"  (delete {state.path} to analyse it again)")
         return {"status": "already done", "events": len(state.data.get("events", [])),
                 "elapsed": state.elapsed_before, "report": state.data.get("report", "")}
 
@@ -1360,7 +1398,8 @@ def main(argv=None):
         description="Detect moving people/objects in security camera videos and save marked screenshots.",
         formatter_class=argparse.ArgumentDefaultsHelpFormatter)
     ap.add_argument("video", help="video file, or a folder: all videos in it and its subfolders, one after another")
-    ap.add_argument("--out", help="output folder (default: <video folder>/events_named, or events_movement with --no-object-detection)")
+    ap.add_argument("--out", help="output folder, also used for progress files, logs and the summary (default: <video folder>/events_named, "
+                                "or events_movement with --no-object-detection, progress files next to the video)")
 
     g = ap.add_argument_group("object detection")
     g.add_argument("--no-object-detection", "--motion-only", dest="no_object_detection", action="store_true",
@@ -1460,7 +1499,7 @@ def main(argv=None):
                      "elapsed": 0.0, "start": start, "source": source})
 
     folder = path.is_dir()
-    summary = path / f"BLIP_summary_{mode}.txt" if folder else None
+    summary = (Path(args.out) if args.out else path) / f"BLIP_summary_{mode}.txt" if folder else None
     t0 = time.time()
     todo = sum(j["status"] != "already done" for j in jobs)
     n = parallel_count(args.parallel, todo) if folder and todo else 1
